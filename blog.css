@@ -447,9 +447,12 @@ body.blog-body a:focus {
   padding: 14px 18px;
   margin: 18px 0;
   text-align: center;
-  font-family: 'Georgia', 'Times New Roman', serif;
   font-size: 16.5px;
   overflow-x: auto;
+}
+
+.formula-block .katex-display {
+  margin: 0;
 }
 
 .frac {
@@ -566,11 +569,26 @@ body.blog-body a:focus {
   color: #111827;
   font-weight: 700;
   border-bottom: 1px solid var(--border-strong);
+  vertical-align: bottom;
 }
 
 .results-table .group-header {
   text-align: center !important;
   border-bottom: 1px solid var(--border-strong);
+}
+
+.results-table .sub-group-header {
+  text-align: center !important;
+  background: #f8fafc;
+  color: #374151;
+  font-size: 12px;
+  font-weight: 700;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border-strong);
+}
+
+.results-table .sub-divider {
+  border-left: 1px solid #e2e8f0;
 }
 
 .results-table .sub-section td {
@@ -831,10 +849,28 @@ pre.bibtex {
 
 .fig1-headline-slot {
   position: relative;
-  min-height: 58px;
-  margin: 2px auto 8px;
+  min-height: 66px;
+  margin: 2px auto 10px;
   max-width: 680px;
   text-align: center;
+}
+
+.ckpt-sub-anchor {
+  position: relative;
+  display: inline-block;
+}
+
+.ckpt-sub-note {
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 400;
+  color: var(--text-muted);
+  line-height: 1.25;
+  margin-top: 1px;
 }
 
 .fig1-headline {
