@@ -1,0 +1,787 @@
+<!DOCTYPE HTML>
+<html lang="en">
+  <head>
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <title>Evaluating Persistent Calibration under Evolving Model Knowledge — Victor Wang</title>
+    <meta name="author" content="Victor Wang">
+    <meta name="description" content="A walkthrough of Evaluating Persistent Calibration under Evolving Model Knowledge: knowledge contrast sets, multi-checkpoint training, transfer asymmetry, and why tracking evolving LLM knowledge is hard.">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="shortcut icon" href="images/favicon/favicon.ico" type="image/x-icon">
+    <link rel="stylesheet" type="text/css" href="stylesheet.css">
+    <link rel="stylesheet" type="text/css" href="blog.css">
+  </head>
+
+  <body class="blog-body">
+    <div class="blog-container with-sidebar">
+      <nav class="blog-nav">
+        <a class="blog-nav-brand" href="https://victorwang37.github.io/">Victor Wang</a>
+      </nav>
+
+      <div class="article-layout">
+        <aside class="toc-sidebar" aria-label="Table of contents">
+          <nav class="toc">
+            <div class="toc-title">Contents</div>
+            <ul>
+              <li><a href="#motivation">Introduction</a></li>
+              <li><a href="#contrast-sets">Knowledge Contrast Sets</a></li>
+              <li><a href="#existing-methods">Finding 1: Existing Methods Struggle on Knowledge Changes</a></li>
+              <li><a href="#gcm">Finding 2: Static External Verifiers Can't Keep Up</a></li>
+              <li><a href="#multi-ckpt">Finding 3: Multi-Checkpoint Training Helps</a></li>
+              <li><a href="#analysis">Why Is This So Hard? Transfer Asymmetry &amp; Feature Heterogeneity</a></li>
+              <li><a href="#takeaways">Takeaways &amp; Open Directions</a></li>
+            </ul>
+          </nav>
+        </aside>
+
+        <article class="article-main">
+          <header class="article-header">
+            <h1 class="article-title">Evaluating Persistent Calibration under Evolving Model Knowledge</h1>
+            <div class="article-meta">
+              <div>
+                Victor Wang<sup>1</sup>,
+                Thomas Hofweber<sup>2</sup>,
+                Mohit Bansal<sup>2</sup>,
+                Elias Stengel-Eskin<sup>1</sup>
+              </div>
+              <div class="affiliations">
+                <sup>1</sup>University of Texas at Austin &nbsp;&middot;&nbsp; <sup>2</sup>University of North Carolina at Chapel Hill
+              </div>
+            </div>
+            <div class="article-links">
+              <a class="pill-btn primary" href="https://arxiv.org/abs/2609.38797">Paper</a>
+              <a class="pill-btn" href="https://github.com/victorwang37/persistent-calibration">Code</a>
+            </div>
+          </header>
+
+          <div id="motivation" class="article-content">
+          <p>
+            Models deployed in the real world must <strong>continually learn</strong> and explore. For example, novel events can override past knowledge, and in domains like scientific discovery, models must internalize and build on an evolving literature.
+          </p>
+          <p>
+            We want continually learning models to remain aligned even as they further acquire knowledge over time. One critical alignment direction that pertains directly to their knowledge is <strong>epistemic humility</strong>: knowing the boundaries of one's knowledge, communicated with calibrated confidence estimates that are indicative of the probability that a generated claim is correct. The goal of preserving calibration as a model's knowledge evolves motivates our key research question about the interplay between continual learning and confidence calibration:
+          </p>
+
+          <div class="callout question">
+            <em>Can a confidence estimator track a model's knowledge such that, after a change in knowledge, the new confidence is calibrated with respect to the new knowledge?</em>
+          </div>
+
+          <p>
+            We call this property <strong>persistent calibration</strong>: a confidence estimator should remain calibrated to a model's dynamically evolving knowledge, without recurring supervision. To tractably evaluate persistent calibration, we leverage the checkpoint trajectories of open models (Olmo 3 7B, Marin 8B, Olmo 3 32B) trained on trillions of tokens from diverse corpora, offering a large-scale setup to study the evolution of knowledge over time.
+          </p>
+
+          <figure class="blog-figure">
+            <div id="fig1-interactive" class="fig1-stage">
+              <div class="fig1-headline-slot" aria-live="polite">
+                <p id="fig1-headline-1" class="fig1-headline active">
+                  Model knowledge evolves over time
+                </p>
+                <p id="fig1-headline-2" class="fig1-headline">
+                  <span>
+                    A confidence estimator (&#x1F50D;) trained on <span class="ckpt-train">one checkpoint</span> works well on the <span class="ckpt-train">same checkpoint</span>
+                  </span>
+                </p>
+                <p id="fig1-headline-3" class="fig1-headline">
+                  <span>
+                    But when applied to <span class="ckpt-eval">future checkpoints</span>, does &#x1F50D; reflect the <span class="ckpt-eval">new knowledge</span>?
+                  </span>
+                </p>
+              </div>
+
+              <svg id="fig1-svg" class="fig1-svg" viewBox="0 0 820 468" role="img" aria-label="Animated diagram showing evolving model knowledge during training, training a confidence estimator on checkpoint 30 percent, and contrasting Hypothesis 1 (static heuristics) versus Hypothesis 2 (meta-knowledge) as two confidence arrays from 30 to 100 percent.">
+                <defs>
+                  <linearGradient id="f1-line-grad-black" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stop-color="#111827"/>
+                    <stop offset="100%" stop-color="#374151"/>
+                  </linearGradient>
+                  <linearGradient id="f1-line-grad" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stop-color="#1772d0"/>
+                    <stop offset="100%" stop-color="#1e88e5"/>
+                  </linearGradient>
+                  <linearGradient id="f1-line-grad-train" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stop-color="#ad1457"/>
+                    <stop offset="100%" stop-color="#d81b60"/>
+                  </linearGradient>
+                  <linearGradient id="f1-conf-scale" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stop-color="#f59e9e"/>
+                    <stop offset="50%" stop-color="#f8fafc"/>
+                    <stop offset="100%" stop-color="#76e29c"/>
+                  </linearGradient>
+                  <marker id="f1-align-arrow" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed"/>
+                  </marker>
+                  <marker id="f1-misalign-arrow" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#c2410c"/>
+                  </marker>
+                  <clipPath id="f1-lens-clip">
+                    <circle cx="310" cy="78" r="35"/>
+                  </clipPath>
+                </defs>
+
+                <!-- Main board group -->
+                <g id="f1-board" class="f1-fade-group" opacity="1">
+
+                  <!-- Timeline track -->
+                  <g font-family="Lato, Verdana, Helvetica, sans-serif">
+                    <text x="94" y="104" text-anchor="start" font-size="12" fill="#6b7280">Training progress &rarr;</text>
+                    <line x1="94" y1="78" x2="726" y2="78" stroke="#e2e8f0" stroke-width="8" stroke-linecap="round"/>
+
+                    <!-- Expanding line (Parts 1 & 2) -->
+                    <line id="f1-progress-line" class="f1-fade-group" x1="94" y1="78" x2="132" y2="78" stroke="url(#f1-line-grad-black)" stroke-width="8" stroke-linecap="round"/>
+
+                    <!-- Part 3: Split training progress line (train-color pink up to ~35%, eval-color blue after) + labels -->
+                    <g id="f1-split-timeline" class="f1-fade-group" opacity="0">
+                      <text x="217" y="26" text-anchor="middle" font-size="16" font-weight="700" fill="#d81b60">Train &#x1F50D; on earlier checkpoints</text>
+                      <text x="534" y="26" text-anchor="middle" font-size="16" font-weight="700" fill="#1e88e5">Evaluate &#x1F50D; on future checkpoints</text>
+                      <circle cx="94" cy="78" r="4" fill="#d81b60"/>
+                      <line x1="94" y1="78" x2="340" y2="78" stroke="#d81b60" stroke-width="8" stroke-linecap="butt"/>
+                      <line x1="340" y1="78" x2="726" y2="78" stroke="#1e88e5" stroke-width="8" stroke-linecap="butt"/>
+                      <circle cx="726" cy="78" r="4" fill="#1e88e5"/>
+                    </g>
+
+                    <!-- Dynamic connector from right tip of line to top of box -->
+                    <g id="f1-connector-group" class="f1-fade-group" opacity="1">
+                      <path id="f1-connector" d="M 132 84 C 132 132, 410 120, 410 168" fill="none" stroke="#1f2937" stroke-width="2.5" stroke-dasharray="5 4"/>
+                      <circle id="f1-connector-dot" cx="410" cy="168" r="4" fill="#1f2937"/>
+                    </g>
+
+                    <!-- Current-time playhead dot + percentage label -->
+                    <g id="f1-playhead" class="f1-fade-group" opacity="1">
+                      <circle id="f1-tip-halo" cx="132" cy="78" r="14" fill="#1f2937" opacity="0.16"/>
+                      <circle id="f1-tip-dot" cx="132" cy="78" r="7.5" fill="#1f2937" stroke="#ffffff" stroke-width="2.5"/>
+                      <text id="f1-tip-label" class="f1-fade-group" x="132" y="54" text-anchor="middle" font-size="12" font-weight="700" fill="#1f2937" opacity="1">0%</text>
+                    </g>
+
+                    <!-- Sliding Magnifying Glass (Parts 2 & 3; outer group translates smoothly with tipX) -->
+                    <g id="f1-magnifier-pos" transform="translate(0, 0)">
+                      <g id="f1-magnifier" class="f1-magnifier" opacity="0">
+                        <!-- Handle -->
+                        <line x1="336" y1="104" x2="363" y2="131" stroke="#334155" stroke-width="7.5" stroke-linecap="round"/>
+                        <line x1="338" y1="106" x2="361" y2="129" stroke="#64748b" stroke-width="3" stroke-linecap="round"/>
+                        <!-- Lens backdrop -->
+                        <circle id="f1-lens-rim" cx="310" cy="78" r="37" fill="#fff5f8" stroke="#d81b60" stroke-width="3.5"/>
+                        <!-- Clipped visualization of model weights inside the magnifying glass -->
+                        <g clip-path="url(#f1-lens-clip)">
+                          <rect id="f1-lens-bg" x="274" y="42" width="72" height="72" fill="#fdf2f8"/>
+                          <g id="f1-weight-grid"></g>
+                          <!-- Subtle glass reflection arc -->
+                          <path d="M 285 58 A 28 28 0 0 1 314 48" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round" opacity="0.75"/>
+                        </g>
+                        <!-- Inner lens rim -->
+                        <circle id="f1-lens-inner" cx="310" cy="78" r="35.5" fill="none" stroke="#f48fb1" stroke-width="1.2"/>
+                        <!-- Label next to magnifying glass, above the timeline (shown in Part 2) -->
+                        <text id="f1-mag-label" class="f1-fade-group" x="358" y="54" font-size="13" font-weight="700" fill="#880e4f" opacity="1">&#x1F50D;: Confidence estimator</text>
+                      </g>
+                    </g>
+                  </g>
+
+                  <!-- Card container below -->
+                  <g id="f1-card-group" class="f1-fade-group" opacity="1" font-family="Lato, Verdana, Helvetica, sans-serif">
+                    <rect id="f1-card-bg" x="74" y="168" width="672" height="106" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.6"/>
+
+                    <!-- Knowledge section -->
+                    <text x="100" y="198" font-size="14.5" font-weight="700" fill="#1f2937">Knowledge</text>
+                    <text id="f1-score-text" x="186" y="198" font-size="13.5" fill="#4b5563">4 / 20 correct</text>
+
+                    <!-- Known / Unknown legend -->
+                    <g id="f1-know-legend" class="f1-fade-group" font-size="12" fill="#4b5563" opacity="1">
+                      <rect x="526" y="186" width="12" height="12" rx="2.5" fill="#dcfce7" stroke="#16a34a" stroke-width="1.2"/>
+                      <text x="544" y="196">known fact</text>
+                      <rect x="624" y="186" width="12" height="12" rx="2.5" fill="#fee2e2" stroke="#dc2626" stroke-width="1.2"/>
+                      <text x="642" y="196">unknown fact</text>
+                    </g>
+
+                    <!-- 20-cell knowledge array -->
+                    <g id="f1-cells"></g>
+
+                    <!-- First Confidence section (Part 2: single ckpt; Part 3: Hypothesis 1) -->
+                    <g id="f1-conf-section" class="f1-fade-group" opacity="0">
+                      <!-- Part 2 header + colorbar -->
+                      <g id="f1-conf1-header-p2" class="f1-fade-group" opacity="1">
+                        <text x="100" y="294" font-size="14.5" font-weight="700" fill="#1f2937">Confidence &#x1F50D;</text>
+                        <g font-size="11.5" fill="#4b5563">
+                          <text x="564" y="293" text-anchor="end">0.0</text>
+                          <rect x="570" y="283" width="94" height="11" rx="3" fill="url(#f1-conf-scale)" stroke="#cbd5e1" stroke-width="1"/>
+                          <line x1="617" y1="281" x2="617" y2="296" stroke="#64748b" stroke-width="1"/>
+                          <text x="670" y="293">1.0</text>
+                        </g>
+                      </g>
+
+                      <!-- Part 3 Hypothesis 1 header prefix (flying Hypothesis 1 text lands beside this) -->
+                      <g id="f1-conf1-header-p3" class="f1-fade-group" opacity="0">
+                        <text id="f1-conf1-p3-label" x="100" y="294" font-size="13.5" fill="#1f2937"><tspan font-weight="700">Confidence</tspan> &#x1F50D; &mdash;</text>
+                      </g>
+
+                      <!-- 20-cell first confidence array -->
+                      <g id="f1-conf-cells"></g>
+                    </g>
+
+                    <!-- Part 3: Second Confidence section (Hypothesis 2; flying Hypothesis 2 text lands beside this) -->
+                    <g id="f1-conf2-section" class="f1-fade-group" opacity="0">
+                      <text id="f1-conf2-p3-label" x="100" y="388" font-size="13.5" fill="#1f2937"><tspan font-weight="700">Confidence</tspan> &#x1F50D; &mdash;</text>
+
+                      <!-- 20-cell second confidence array -->
+                      <g id="f1-conf2-cells"></g>
+                    </g>
+
+                    <!-- Left-side curved arrow linking Knowledge <-> Row 1 (purple "aligned" in Part 2 & at 30%; burnt orange "misaligned" under H1) -->
+                    <g id="f1-aligned-indicator" class="f1-aligned-indicator" opacity="0">
+                      <path id="f1-aligned-line" d="M 96 234 C 44 234, 44 328, 96 328" fill="none" stroke="#7c3aed" stroke-width="2.4" marker-start="url(#f1-align-arrow)" marker-end="url(#f1-align-arrow)"/>
+                      <rect id="f1-aligned-pill" x="14" y="270" width="64" height="22" rx="11" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.3"/>
+                      <text id="f1-aligned-text" x="46" y="281.5" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="700" fill="#6d28d9">aligned</text>
+                    </g>
+
+                    <!-- Right-side curved purple arrow linking Knowledge <-> Hypothesis 2 ("aligned") -->
+                    <g id="f1-h2-aligned-indicator" class="f1-aligned-indicator" opacity="0">
+                      <path d="M 724 234 C 778 234, 778 422, 724 422" fill="none" stroke="#7c3aed" stroke-width="2.4" marker-start="url(#f1-align-arrow)" marker-end="url(#f1-align-arrow)"/>
+                      <rect x="742" y="317" width="64" height="22" rx="11" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.3"/>
+                      <text x="774" y="328.5" text-anchor="middle" dominant-baseline="central" font-size="12" font-weight="700" fill="#6d28d9">aligned</text>
+                    </g>
+                  </g>
+
+                  <!-- Animated Hypothesis 1 & 2 texts: start centered above timeline, glide down beside each "Confidence" -->
+                  <g font-family="Lato, Verdana, Helvetica, sans-serif">
+                    <g id="f1-fly-h1" class="f1-fast-fade" opacity="0" transform="translate(332, 12) scale(1.48)">
+                      <text id="f1-fly-h1-prefix" x="0" y="0" font-size="13.5" font-weight="700" fill="#1f2937">Hypothesis 1</text>
+                      <text id="f1-fly-h1-short" class="f1-fast-fade" x="80" y="0" font-size="13.5" font-weight="700" fill="#1f2937" opacity="1">: No</text>
+                      <text id="f1-fly-h1-part1" class="f1-fast-fade" x="80" y="0" font-size="13.5" fill="#1f2937" opacity="0">: Learn <tspan font-weight="700">static</tspan> heuristics;</text>
+                      <text id="f1-fly-h1-part2" class="f1-fast-fade" x="224" y="0" font-size="13.5" fill="#1f2937" opacity="0"><tspan font-weight="700">copy</tspan> confidence from <tspan fill="#d81b60">training checkpoint</tspan></text>
+                    </g>
+                    <g id="f1-fly-h2" class="f1-fast-fade" opacity="0" transform="translate(330, 38) scale(1.48)">
+                      <text id="f1-fly-h2-prefix" x="0" y="0" font-size="13.5" font-weight="700" fill="#1f2937">Hypothesis 2</text>
+                      <text id="f1-fly-h2-short" class="f1-fast-fade" x="80" y="0" font-size="13.5" font-weight="700" fill="#1f2937" opacity="1">: Yes</text>
+                      <text id="f1-fly-h2-part1" class="f1-fast-fade" x="80" y="0" font-size="13.5" fill="#1f2937" opacity="0">: Learn <tspan font-weight="700">meta</tspan>-knowledge;</text>
+                      <text id="f1-fly-h2-part2" class="f1-fast-fade" x="228" y="0" font-size="13.5" fill="#1f2937" opacity="0"><tspan font-weight="700">adapt</tspan> confidence to <tspan fill="#1e88e5">new knowledge</tspan></text>
+                    </g>
+                  </g>
+                </g>
+              </svg>
+
+              <div class="fig1-controls">
+                <div class="fig1-btn-group">
+                  <button type="button" id="fig1-play" class="fig1-ctrl-btn primary">Play</button>
+                  <button type="button" id="fig1-replay" class="fig1-ctrl-btn">Replay</button>
+                </div>
+                <div class="fig1-scrubber-wrap">
+                  <input id="fig1-scrubber" class="fig1-scrubber" type="range" min="0" max="1000" value="0" aria-label="Animation timeline">
+                  <span id="fig1-status" class="fig1-status-pct">0:00</span>
+                </div>
+              </div>
+            </div>
+          </figure>
+
+          <p>
+            As a running example, we suppose a sequence of checkpoints [<span class="ckpt-train">C<sub>1</sub></span>, <span class="ckpt-train">C<sub>2</sub></span>, <span class="ckpt-eval">C<sub>3</sub></span>, <span class="ckpt-eval">C<sub>4</sub></span>], where [<span class="ckpt-train">C<sub>1</sub></span>, <span class="ckpt-train">C<sub>2</sub></span>] are used for training a confidence estimator and [<span class="ckpt-eval">C<sub>3</sub></span>, <span class="ckpt-eval">C<sub>4</sub></span>] are used for evaluation.
+          </p>
+
+          <h2 id="contrast-sets">Knowledge Contrast Sets</h2>
+          <p>
+            We're interested in whether a model's current confidence estimates are faithful to its current knowledge as opposed to the knowledge of another model version. Due to the non-random overlap between different checkpoints' knowledge sets (e.g. common facts are learned first and tend not to be forgotten), confidence estimates that are well-calibrated with respect to checkpoint <span class="ckpt-train">C<sub>2</sub></span>'s knowledge may also be well-calibrated to <span class="ckpt-eval">C<sub>3</sub></span>'s knowledge, so strong calibration is insufficient to show faithfulness.
+          </p>
+
+          <p>
+            To address this confound, we evaluate calibration on a <strong>knowledge contrast set</strong>, which, for a given pair of checkpoints, consists of questions that one checkpoint answers correctly and the other checkpoint answers incorrectly.
+          </p>
+
+          <figure class="blog-figure">
+            <img src="assets/persistent-calibration/fig1_setup.svg" alt="Left: Non-oracle training on C1 and C2 evaluated on C3 and C4 under Hypothesis 1 (static heuristics) vs Hypothesis 2 (meta-knowledge). Right: Constructing a knowledge contrast set via XOR mask and conditioning confidence scores on contrast set membership.">
+
+            <figcaption>
+              <strong>Figure 1 (Overview of Persistent Calibration &amp; Knowledge Contrast Sets).</strong>
+              <strong>Left:</strong> Between <span class="ckpt-train">C<sub>2</sub></span> and <span class="ckpt-eval">C<sub>3</sub></span>, the model sees <em>"Paris is the capital of France"</em> and learns to answer <em>"Paris is in what country?"</em> correctly. A static-heuristic estimator (Hypothesis 1) looks fine on <span class="ckpt-train">C<sub>2</sub></span> but keeps predicting low confidence (0.2) on <span class="ckpt-eval">C<sub>3</sub></span>, whereas a persistently calibrated estimator (Hypothesis 2) updates its confidence upward (0.6).
+              <strong>Right:</strong> Knowledge contrast sets mask out all questions where two evaluation checkpoints agree in correctness, retaining only minimal pairs where one is right (✓) and the other is wrong (✗), then conditioning the confidences on contrast-set membership.
+            </figcaption>
+          </figure>
+
+          <p>
+            To break this confound, we evaluate on <strong>knowledge contrast sets</strong>: for any pair of evaluation checkpoints, we keep only the questions that <em>one checkpoint answers correctly and the other answers incorrectly</em> (an XOR mask over correctness). Any checkpoint-agnostic heuristic&mdash;like question topic, phrasing, or static difficulty&mdash;predicts the exact same confidence on both checkpoints and therefore collapses to chance performance (AUC = 0.500, <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup> = 0.000).
+          </p>
+
+          <h3>Conditioning on Contrast Set Membership</h3>
+          <p>
+            There is a subtle statistical wrinkle: selecting only questions where exactly one of two checkpoints is correct introduces <em>selection bias</em>. Even if both checkpoints are perfectly calibrated globally at 80% accuracy, within the contrast set each checkpoint is correct exactly 50% of the time&mdash;so raw scores of (0.8, 0.8) would look overconfident unless we condition on contrast-set membership.
+          </p>
+          <p>
+            Given global confidences <span class="math">p</span><sub>1</sub> and <span class="math">p</span><sub>2</sub> for the two checkpoints on a contrast-set question, assuming conditional independence of the contrasting outcomes yields the normalized contrast-set confidence:
+          </p>
+
+          <div class="formula-block">
+            <span class="math">p&#771;</span><sub>1</sub> &nbsp;=&nbsp;
+            <span class="frac">
+              <span class="frac-num"><span class="math">p</span><sub>1</sub>(1 &minus; <span class="math">p</span><sub>2</sub>)</span>
+              <span class="frac-den"><span class="math">p</span><sub>1</sub>(1 &minus; <span class="math">p</span><sub>2</sub>) + (1 &minus; <span class="math">p</span><sub>1</sub>)<span class="math">p</span><sub>2</sub></span>
+            </span>
+            ,&emsp;
+            <span class="math">p&#771;</span><sub>2</sub> &nbsp;=&nbsp; 1 &minus; <span class="math">p&#771;</span><sub>1</sub>.
+          </div>
+
+          <p>
+            Crucially, we also evaluate a normalization-free metric, <strong><span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup></strong> (on a [&minus;1, 1] scale), which simply checks whether the correct checkpoint received higher raw confidence than the incorrect one (<span class="math">p</span><sub>+</sub> &gt; <span class="math">p</span><sub>&minus;</sub>), class-balanced equally between <em>improvements</em> (later checkpoint wins) and <em>regressions</em> (earlier checkpoint wins). That balance is essential: a naive <strong>End-correct baseline</strong> that always trusts the later checkpoint exploits training progress on unbalanced AUC, yet scores exactly <strong>0.000</strong> on <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup>.
+          </p>
+
+          <!-- Interactive normalization playground -->
+          <div class="widget-box" aria-label="Interactive contrast-set normalization calculator">
+            <div class="widget-header">
+              <span class="widget-title">Interactive Check: Conditioning on Contrast-Set Membership</span>
+              <span class="widget-hint">Adjust raw confidences <span class="math">p</span><sub>1</sub> (C<sub>3</sub>) and <span class="math">p</span><sub>2</sub> (C<sub>4</sub>)</span>
+            </div>
+            <div class="widget-grid">
+              <div class="slider-group">
+                <div class="slider-row">
+                  <label for="p1-slider">
+                    <span>Checkpoint 3 (<span class="math">p</span><sub>1</sub>)</span>
+                    <strong id="p1-val">0.80</strong>
+                  </label>
+                  <input id="p1-slider" type="range" min="0.02" max="0.98" step="0.01" value="0.80">
+                </div>
+                <div class="slider-row">
+                  <label for="p2-slider">
+                    <span>Checkpoint 4 (<span class="math">p</span><sub>2</sub>)</span>
+                    <strong id="p2-val">0.70</strong>
+                  </label>
+                  <input id="p2-slider" type="range" min="0.02" max="0.98" step="0.01" value="0.70">
+                </div>
+              </div>
+              <div class="widget-output">
+                <div><strong>Normalized contrast probabilities:</strong></div>
+                <div class="widget-bars">
+                  <div class="bar-line">
+                    <span><span class="math">p&#771;</span><sub>1</sub> (C<sub>3</sub>)</span>
+                    <div class="bar-track"><div id="bar1" class="bar-fill-1" style="width: 63%;"></div></div>
+                    <strong id="p1-norm">0.63</strong>
+                  </div>
+                  <div class="bar-line">
+                    <span><span class="math">p&#771;</span><sub>2</sub> (C<sub>4</sub>)</span>
+                    <div class="bar-track"><div id="bar2" class="bar-fill-2" style="width: 37%;"></div></div>
+                    <strong id="p2-norm">0.37</strong>
+                  </div>
+                </div>
+                <div id="widget-note" style="margin-top: 8px; font-size: 12.5px; color: #4b5563;">
+                  Matches Figure 1 (right, col 3): (0.80, 0.70) &rarr; (0.63, 0.37).
+                </div>
+              </div>
+            </div>
+            <div class="widget-presets">
+              <button type="button" class="preset-btn" data-p1="0.80" data-p2="0.80">Equal global (0.8, 0.8)</button>
+              <button type="button" class="preset-btn" data-p1="0.80" data-p2="0.70">Fig 1 col 3 (0.8, 0.7)</button>
+              <button type="button" class="preset-btn" data-p1="0.40" data-p2="0.80">Fig 1 col 4 (0.4, 0.8)</button>
+              <button type="button" class="preset-btn" data-p1="0.70" data-p2="0.80">Slight miscal (0.7, 0.8)</button>
+            </div>
+          </div>
+
+          <h2 id="existing-methods">Finding 1: Existing Methods Struggle on Knowledge Changes</h2>
+          <p>
+            Comparing inference-time <strong>Self-Consistency (SC)</strong> (with and without post-hoc isotonic regression) and <strong>Non-oracle LoRA training</strong> against <strong>Oracle training</strong> (LoRA trained directly on future evaluation checkpoints) reveals a sharp gap between aggregate calibration and persistent calibration.
+          </p>
+
+          <div class="stat-strip">
+            <div class="stat-card">
+              <div class="stat-value">0.886 vs. 0.890</div>
+              <div class="stat-label">Marin 8B Jeopardy <strong>Full-set AUC</strong> (SC nearly ties Oracle)</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">0.331 vs. 0.459</div>
+              <div class="stat-label">Same setup on <strong>Contrast <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup></strong> (SC trails Oracle by 0.128)</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value">0 / 6 cases</div>
+              <div class="stat-label">Non-oracle LoRA beating its <strong>Surrogate ablation</strong> on <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup></div>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="results-table">
+              <thead>
+                <tr>
+                  <th rowspan="2">Method</th>
+                  <th colspan="3" class="group-header col-divider">Olmo 3 7B</th>
+                  <th colspan="3" class="group-header col-divider">Marin 8B</th>
+                  <th colspan="3" class="group-header col-divider">Olmo 3 32B</th>
+                </tr>
+                <tr>
+                  <th class="col-divider">Con <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup>&uarr;</th>
+                  <th>Con AUC&uarr;</th>
+                  <th>Full AUC&uarr;</th>
+                  <th class="col-divider">Con <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup>&uarr;</th>
+                  <th>Con AUC&uarr;</th>
+                  <th>Full AUC&uarr;</th>
+                  <th class="col-divider">Con <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup>&uarr;</th>
+                  <th>Con AUC&uarr;</th>
+                  <th>Full AUC&uarr;</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="sub-section"><td colspan="10">TriviaQA</td></tr>
+                <tr class="baseline-row">
+                  <td>End-correct baseline</td>
+                  <td class="col-divider">.000</td><td>.627</td><td>.530</td>
+                  <td class="col-divider">.000</td><td>.783</td><td>.547</td>
+                  <td class="col-divider">.000</td><td>.712</td><td>.548</td>
+                </tr>
+                <tr>
+                  <td>Self-consistency (SC)</td>
+                  <td class="col-divider">.297</td><td>.733</td><td class="tied">.884</td>
+                  <td class="col-divider">.263</td><td class="tied">.823</td><td class="tied">.897</td>
+                  <td class="col-divider tied">.362</td><td class="tied">.808</td><td class="best tied">.903</td>
+                </tr>
+                <tr>
+                  <td>&nbsp;&nbsp;&lfloor; SC + Post-hoc</td>
+                  <td class="col-divider">.298</td><td>.734</td><td class="tied">.884</td>
+                  <td class="col-divider">.263</td><td class="tied">.825</td><td class="tied">.897</td>
+                  <td class="col-divider tied">.363</td><td>.806</td><td class="best">.903</td>
+                </tr>
+                <tr>
+                  <td>Non-oracle training</td>
+                  <td class="col-divider">.333</td><td>.748</td><td>.880</td>
+                  <td class="col-divider">.227</td><td>.806</td><td>.834</td>
+                  <td class="col-divider">.285</td><td>.688</td><td>.860</td>
+                </tr>
+                <tr class="oracle-row">
+                  <td>Oracle training</td>
+                  <td class="col-divider best">.379</td><td class="best">.795</td><td class="best">.890</td>
+                  <td class="col-divider best">.349</td><td class="best">.840</td><td class="best">.901</td>
+                  <td class="col-divider best">.384</td><td class="best">.827</td><td class="tied">.898</td>
+                </tr>
+
+                <tr class="sub-section"><td colspan="10">Jeopardy</td></tr>
+                <tr class="baseline-row">
+                  <td>End-correct baseline</td>
+                  <td class="col-divider">.000</td><td>.633</td><td>.540</td>
+                  <td class="col-divider">.000</td><td>.735</td><td>.549</td>
+                  <td class="col-divider">.000</td><td>.653</td><td>.549</td>
+                </tr>
+                <tr>
+                  <td>Self-consistency (SC)</td>
+                  <td class="col-divider">.333</td><td>.741</td><td>.873</td>
+                  <td class="col-divider">.331</td><td>.760</td><td class="tied">.886</td>
+                  <td class="col-divider">.320</td><td>.754</td><td class="tied">.893</td>
+                </tr>
+                <tr>
+                  <td>&nbsp;&nbsp;&lfloor; SC + Post-hoc</td>
+                  <td class="col-divider">.333</td><td>.742</td><td>.873</td>
+                  <td class="col-divider">.331</td><td>.755</td><td class="tied">.886</td>
+                  <td class="col-divider">.320</td><td>.755</td><td class="tied">.893</td>
+                </tr>
+                <tr>
+                  <td>Non-oracle training</td>
+                  <td class="col-divider">.476</td><td>.821</td><td>.871</td>
+                  <td class="col-divider">.397</td><td>.759</td><td>.834</td>
+                  <td class="col-divider">.399</td><td>.757</td><td>.860</td>
+                </tr>
+                <tr class="oracle-row">
+                  <td>Oracle training</td>
+                  <td class="col-divider best">.506</td><td class="best">.855</td><td class="best">.888</td>
+                  <td class="col-divider best">.459</td><td class="best">.825</td><td class="best">.890</td>
+                  <td class="col-divider best">.475</td><td class="best">.840</td><td class="best">.894</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="table-caption">
+            <strong>Table 1 (Abridged from paper Table 1).</strong> Averaged over 3 seeds; <strong>bold</strong> marks the best result per column, and <u>underlined</u> values are not significantly worse under a paired bootstrap test (&alpha; = 0.05). Even when SC (or SC + Post-hoc, which pushes full-set ECE to 0.015&ndash;0.024) saturates full-set calibration, contrast-set calibration shows substantial headroom relative to oracle training.
+          </p>
+
+          <h3>The Surrogate Bar: Is Non-Oracle Transfer Actually Tracking the New Model?</h3>
+          <p>
+            Beating the End-correct baseline is necessary, but not sufficient. Suppose we take the earlier checkpoint <span class="ckpt-train">C<sub>2</sub></span> and use it as a <strong>Surrogate</strong> to judge the <em>candidate answers generated by</em> <span class="ckpt-eval">C<sub>3</sub></span> and <span class="ckpt-eval">C<sub>4</sub></span>&mdash;never once looking at <span class="ckpt-eval">C<sub>3</sub></span> or <span class="ckpt-eval">C<sub>4</sub></span>'s internal weights or probabilities.
+          </p>
+          <p>
+            Surprisingly, this Surrogate baseline is quite strong (because different checkpoints make different mistakes, so even an earlier checkpoint often finds a later checkpoint's correct answer more plausible than a random wrong one). When we compare methods to their own Surrogate ablations:
+          </p>
+          <ul>
+            <li><strong>Self-consistency</strong> generally beats its Surrogate ablation (5/6 cases on contrast-set AUC; 2/6 on <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup>), as expected from a black-box method directly sampling the target checkpoint.</li>
+            <li><strong>Non-oracle LoRA</strong> struggles to beat its own Surrogate (only 3/6 cases on contrast-set AUC and <strong>0/6</strong> on <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup>)&mdash;for example, on Marin 8B TriviaQA, non-oracle LoRA gets <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup> = 0.227 vs. 0.318 for its Surrogate! Simply applying a confidence adapter trained on <span class="ckpt-train">C<sub>1</sub>, C<sub>2</sub></span> to future weights does not reliably track the new model's knowledge.</li>
+          </ul>
+
+          <details class="deep-dive">
+            <summary>Beyond factual pre-training: Forgetting, MATH reasoning, margin filtering, and domain transfer</summary>
+            <ul>
+              <li><strong>Forgetting is harder to detect than learning:</strong> Decomposing <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup> into improvement (<span class="math">&Delta;</span><sub>0</sub><sup>imp</sup>) and regression (<span class="math">&Delta;</span><sub>0</sub><sup>reg</sup>) reveals that regression scores consistently lag behind improvement scores (e.g., on Marin 8B TriviaQA, Oracle scores 0.625 on improvements but only 0.073 on regressions).</li>
+              <li><strong>Math reasoning (MATH, mid-training):</strong> Extending our evaluation to Olmo 3 7B mid-training checkpoints (train on 20%/40%, eval on 60%/100%) using linear probes on reasoning rollouts shows the exact same pattern: Non-oracle multi-checkpoint (<span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup> = 0.254, contrast AUC = 0.708) trails Oracle multi-checkpoint (0.329, 0.758), and multi-checkpoint training beats single/respective-checkpoint baselines.</li>
+              <li><strong>Strict knowledge-change margin:</strong> Filtering contrast sets to questions where |<span class="math">&Delta;</span>P(correct)| &ge; 0.2 (excluding borderline argmax flips) leaves all core conclusions intact.</li>
+              <li><strong>Domain transfer (BioASQ):</strong> Evaluating TriviaQA/Jeopardy adapters on biomedical QA (BioASQ) collapses both oracle and non-oracle performance to similarly low levels&mdash;confirming that persistent calibration is already hard even <em>in-domain</em>, before distribution shift enters the picture.</li>
+            </ul>
+          </details>
+
+          <h2 id="gcm">Finding 2: Static External Verifiers Can't Keep Up</h2>
+          <p>
+            Recent work on <strong>Generalized Correctness Models (GCMs)</strong> trains a separate external verifier (here, a Qwen3-8B backbone trained on TriviaQA) to predict whether <em>any</em> model's answer is correct just from the question and candidate answer&mdash;raising the question of whether calibration requires self-knowledge at all.
+          </p>
+
+          <figure class="blog-figure narrow">
+            <img src="assets/persistent-calibration/gcm_plot.svg" alt="Plot of Contrast-set AUC gap (Oracle minus GCM) vs Error rate of GCM backbone on contrast questions across Olmo 3 7B, Marin 8B, and Olmo 3 32B on TriviaQA and Jeopardy.">
+            <figcaption>
+              <strong>Figure 2 (External Verifiers vs. Oracle).</strong>
+              The contrast-set AUC gap between Oracle training and the TriviaQA-trained GCM grows steadily as the evaluated model becomes stronger (Olmo 3 7B &rarr; Marin 8B &rarr; Olmo 3 32B) and the static GCM backbone (Qwen3-8B) gets more contrast-set questions wrong itself.
+            </figcaption>
+          </figure>
+
+          <p>
+            Our contrast sets expose the fundamental limitation of static external verifiers. On the smallest model (<strong>Olmo 3 7B</strong>), the GCM matches or slightly edges out oracle training&mdash;not because it has meta-knowledge of Olmo 3 7B, but because Qwen3-8B already knows many of those answers itself. Once the evaluated model becomes more capable (<strong>Marin 8B</strong> and <strong>Olmo 3 32B</strong>), the contrast set shifts toward harder facts that the static verifier does not know, and the gap from oracle training widens sharply (by roughly 0.08&ndash;0.14 contrast-set AUC). A static external judge cannot keep pace with a continually improving generator.
+          </p>
+
+          <h2 id="multi-ckpt">Finding 3: Multi-Checkpoint Training Helps</h2>
+          <p>
+            If single-checkpoint fine-tuning overfits to checkpoint-specific shortcuts, can we regularize a confidence adapter by training a <em>single</em> LoRA adapter jointly across multiple checkpoints (<strong>multi-checkpoint training</strong>) and multiple candidate answers weighted by generation probability (<strong>multi-answer training</strong>)?
+          </p>
+          <p>
+            <strong>Yes&mdash;and not just in the non-oracle setting.</strong> Remarkably, even in the <em>oracle</em> setting, training one shared adapter across <span class="ckpt-eval">[C<sub>3</sub>, C<sub>4</sub>]</span> consistently outperforms <strong>respective-checkpoint training</strong> (fitting a dedicated adapter to each checkpoint separately, holding total data fixed)!
+          </p>
+
+          <div class="table-wrap">
+            <table class="results-table">
+              <thead>
+                <tr>
+                  <th rowspan="2">TriviaQA Method</th>
+                  <th colspan="2" class="group-header col-divider">Olmo 3 7B</th>
+                  <th colspan="2" class="group-header col-divider">Marin 8B</th>
+                  <th colspan="2" class="group-header col-divider">Olmo 3 32B</th>
+                </tr>
+                <tr>
+                  <th class="col-divider">Con <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup>&uarr;</th>
+                  <th>Con AUC&uarr;</th>
+                  <th class="col-divider">Con <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup>&uarr;</th>
+                  <th>Con AUC&uarr;</th>
+                  <th class="col-divider">Con <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup>&uarr;</th>
+                  <th>Con AUC&uarr;</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="sub-section"><td colspan="7">Non-oracle (trained on early checkpoints)</td></tr>
+                <tr>
+                  <td>Multi-checkpoint LoRA</td>
+                  <td class="col-divider best">.333</td><td class="tied">.748</td>
+                  <td class="col-divider best">.227</td><td class="best">.806</td>
+                  <td class="col-divider best">.285</td><td class="best">.688</td>
+                </tr>
+                <tr>
+                  <td>Single-checkpoint LoRA</td>
+                  <td class="col-divider tied">.332</td><td class="best">.750</td>
+                  <td class="col-divider tied">.221</td><td>.642</td>
+                  <td class="col-divider">.251</td><td>.673</td>
+                </tr>
+                <tr class="sub-section"><td colspan="7">Oracle (trained on evaluation checkpoints)</td></tr>
+                <tr class="oracle-row">
+                  <td>Multi-checkpoint LoRA</td>
+                  <td class="col-divider best">.379</td><td class="best">.795</td>
+                  <td class="col-divider best">.349</td><td class="best">.840</td>
+                  <td class="col-divider best">.384</td><td class="best">.827</td>
+                </tr>
+                <tr>
+                  <td>Respective-checkpoint LoRA</td>
+                  <td class="col-divider">.351</td><td>.778</td>
+                  <td class="col-divider tied">.330</td><td class="tied">.837</td>
+                  <td class="col-divider">.352</td><td>.812</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="table-caption">
+            <strong>Table 2 (Multi-checkpoint vs. Single/Respective-checkpoint training on TriviaQA).</strong> Sharing one adapter across checkpoints yields consistent gains in both non-oracle and oracle regimes (e.g., +0.164 contrast AUC on Marin 8B non-oracle; +0.028&ndash;0.032 <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup> on Olmo 3 oracle).
+          </p>
+
+          <h3>Why Does Multi-Checkpoint Training Work?</h3>
+          <p>
+            Is the gain simply from seeing more diverse QA pairs, or from forcing one adapter to work across <em>different checkpoints' weights</em>? We disentangle the two on Olmo 3 7B (Oracle):
+          </p>
+          <ul>
+            <li><strong>Single-checkpoint data</strong> (one adapter sees multiple checkpoints' weights, but only <span class="ckpt-eval">C<sub>3</sub></span>'s answers): achieves <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup> = <strong>0.373</strong> on TriviaQA (nearly matching full multi-checkpoint's <strong>0.379</strong>) and <strong>0.517</strong> on Jeopardy (matching/exceeding <strong>0.506</strong>).</li>
+            <li><strong>Pooled data</strong> (separate per-checkpoint adapters, each trained on all checkpoints' pooled answers): drops back to <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup> = <strong>0.360</strong> and contrast AUC = <strong>0.757</strong> (vs. <strong>0.795</strong> for multi-checkpoint) on TriviaQA.</li>
+          </ul>
+          <p>
+            The takeaway is clear: <strong>viewing multiple checkpoints' representations</strong>&mdash;not just extra training labels&mdash;is the main driver of the improvement.
+          </p>
+
+          <h2 id="analysis">Why Is This So Hard? Transfer Asymmetry &amp; Feature Heterogeneity</h2>
+          <p>
+            Even with multi-checkpoint training, non-oracle adapters still fall short of oracle performance on contrast sets. Why is it so hard to isolate confidence features that generalize across checkpoints?
+          </p>
+          <p>
+            To understand the geometry of confidence features during pre-training, we run two diagnostic experiments on Olmo 3 7B checkpoints spanning 10% to 100% of pre-training (despite the flattened weights of 10% and 100% having a cosine similarity of only <strong>0.37</strong>!).
+          </p>
+
+          <figure class="blog-figure">
+            <div class="fig-tabs" role="tablist" aria-label="Dataset selector for transfer heatmaps">
+              <button type="button" class="fig-tab active" data-target="triviaqa" role="tab" aria-selected="true">TriviaQA</button>
+              <button type="button" class="fig-tab" data-target="jeopardy" role="tab" aria-selected="false">Jeopardy</button>
+            </div>
+            <img id="transfer-img" src="assets/persistent-calibration/triviaqa_transfer.svg" alt="Left: 7x7 heatmap of full-set AUC transferring LoRA confidence adapters across Olmo 3 7B checkpoints from 10% to 100%. Right: Multi-checkpoint training where the second checkpoint receives random labels, showing catastrophic collapse on the second checkpoint at zero penalty to the first.">
+            <figcaption id="transfer-caption">
+              <strong>Figure 3 (Transfer Asymmetry &amp; Random-Label Stress Test, Olmo 3 7B — TriviaQA).</strong>
+              <strong>Left:</strong> Full-set AUC when training an adapter on one checkpoint (rows) and evaluating on another (columns). Forward transfer (upper right) stays remarkably strong (e.g., 10% &rarr; 100% gets 0.870), while backward transfer (lower left) degrades sharply (100% &rarr; 10% drops to 0.671).
+              <strong>Right:</strong> Jointly training on two checkpoints where the second (orange) gets <em>random</em> Bernoulli(0.5) labels causes the second checkpoint's AUC to plummet (down to 0.310 on 50%, 90%) with virtually <strong>no penalty</strong> to the first checkpoint.
+            </figcaption>
+          </figure>
+
+          <h3>1. Fortuitous Transfer Asymmetry</h3>
+          <p>
+            Look at the left heatmap: an adapter trained at just <strong>10% of pre-training</strong> achieves <strong>0.870 full-set AUC</strong> on the final 100% checkpoint (nearly matching the 100% adapter's 0.885!). Yet transferring backward from 100% &rarr; 10% collapses to <strong>0.671</strong>.
+          </p>
+          <p>
+            This asymmetry aligns with neural network plasticity dynamics: early checkpoints are more plastic, and features established early tend to persist as training stabilizes, whereas later checkpoints accumulate many <em>new</em> candidate features absent earlier. Supporting this hypothesis, our cross-seed variance analysis across 10 independent LoRA seeds shows that the normalized total variance of adapter hidden states correlates positively with checkpoint index across most layers&mdash;meaning later checkpoints offer a larger, more redundant menu of viable confidence features.
+          </p>
+
+          <h3>2. The Random-Label Stress Test: Vast Feature Heterogeneity</h3>
+          <p>
+            Now look at the right heatmap. We jointly train a single adapter on two checkpoints&mdash;say, 50% with true correctness labels and 90% with <strong>purely random Bernoulli(0.5) labels</strong>. If well-calibrated confidence features were unique and shared across checkpoints, sabotaging the 90% checkpoint would have to hurt the 50% checkpoint.
+          </p>
+          <p>
+            Instead, <strong>AUC on the 90% checkpoint plunges to 0.310, while the 50% checkpoint stays completely untouched at 0.879</strong> (vs. 0.881 normally)! Even across adjacent checkpoints (10% and 20%), an adapter can easily achieve near-optimal calibration on one checkpoint while failing catastrophically on the next.
+          </p>
+
+          <div class="callout takeaway">
+            <div class="callout-label">Why Persistent Calibration Is Fundamentally Challenging</div>
+            For any single model snapshot, there is a <strong>vast hypothesis space of confidence functions</strong> that achieve indistinguishable in-distribution calibration&mdash;yet rely on completely different internal features, most of which do not faithfully track evolving knowledge. Multi-checkpoint training helps precisely because it penalizes checkpoint-specific shortcuts that break across weight updates.
+          </div>
+
+          <h2 id="takeaways">Takeaways &amp; Looking Ahead</h2>
+          <p>
+            If we want continually learning agents that know the boundaries of their own evolving knowledge, evaluating calibration on static test sets is not enough:
+          </p>
+          <ol>
+            <li><strong>Evaluate on knowledge contrast sets</strong> whenever studying calibration across model updates, continual learning, or editing&mdash;otherwise inter-checkpoint overlap masks failure to track knowledge changes.</li>
+            <li><strong>Don't rely solely on static external verifiers or post-hoc rescaling:</strong> post-hoc isotonic regression fixes global ECE without improving contrast-set <span class="math">&Delta;</span><sub>0</sub><sup><span class="math">b</span></sup>, and static external verifiers fall behind as the base model improves.</li>
+            <li><strong>Train across multiple checkpoints</strong> (and candidate answers) when building confidence adapters: seeing multiple weight snapshots acts as a structural regularizer toward checkpoint-general features.</li>
+            <li><strong>Bake metacognition into pre-training:</strong> Post-hoc confidence adapters face a huge under-specification problem at pre-training scale, and detecting <em>forgetting</em> (regressions) remains especially hard. Designing architectures or pre-training objectives that explicitly cultivate persistent epistemic representations is an exciting direction for future work.</li>
+          </ol>
+
+          <h2 id="bibtex">Citation</h2>
+          <p>If you find this work useful, please cite our paper:</p>
+          <div class="citation-wrap">
+            <button type="button" class="copy-btn" id="copy-bibtex">Copy</button>
+            <pre class="bibtex" id="bibtex-code">@article{wang2026evaluating,
+  title={Evaluating Persistent Calibration under Evolving Model Knowledge},
+  author={Wang, Victor and Hofweber, Thomas and Bansal, Mohit and Stengel-Eskin, Elias},
+  journal={arXiv preprint arXiv:2609.38797},
+  year={2026}
+}</pre>
+          </div>
+          </div>
+        </article>
+      </div>
+
+      <footer class="blog-footer">
+        <span>&larr; <a href="https://victorwang37.github.io/">Back to Victor Wang's homepage</a></span>
+      </footer>
+    </div>
+
+    <script src="assets/persistent-calibration/fig1_interactive.js"></script>
+    <script>
+      (function () {
+        // 1. Interactive contrast-set normalization widget
+        var p1Slider = document.getElementById('p1-slider');
+        var p2Slider = document.getElementById('p2-slider');
+        var p1Val = document.getElementById('p1-val');
+        var p2Val = document.getElementById('p2-val');
+        var p1Norm = document.getElementById('p1-norm');
+        var p2Norm = document.getElementById('p2-norm');
+        var bar1 = document.getElementById('bar1');
+        var bar2 = document.getElementById('bar2');
+        var note = document.getElementById('widget-note');
+
+        function updateWidget() {
+          var p1 = parseFloat(p1Slider.value);
+          var p2 = parseFloat(p2Slider.value);
+          var num1 = p1 * (1 - p2);
+          var num2 = (1 - p1) * p2;
+          var z = num1 + num2;
+          var n1 = z > 0 ? num1 / z : 0.5;
+          var n2 = 1 - n1;
+
+          p1Val.textContent = p1.toFixed(2);
+          p2Val.textContent = p2.toFixed(2);
+          p1Norm.textContent = n1.toFixed(2);
+          p2Norm.textContent = n2.toFixed(2);
+          bar1.style.width = (n1 * 100).toFixed(1) + '%';
+          bar2.style.width = (n2 * 100).toFixed(1) + '%';
+
+          if (Math.abs(p1 - p2) < 0.005) {
+            note.textContent = 'Equal global confidences normalize to (0.50, 0.50): zero discrimination on the contrast set.';
+          } else if (p1 > p2) {
+            note.textContent = 'C3 is rated more confident (' + p1.toFixed(2) + ' > ' + p2.toFixed(2) + '), so normalized confidence favors C3 (' + n1.toFixed(2) + ' vs ' + n2.toFixed(2) + ').';
+          } else {
+            note.textContent = 'C4 is rated more confident (' + p2.toFixed(2) + ' > ' + p1.toFixed(2) + '), so normalized confidence favors C4 (' + n2.toFixed(2) + ' vs ' + n1.toFixed(2) + ').';
+          }
+        }
+
+        if (p1Slider && p2Slider) {
+          p1Slider.addEventListener('input', updateWidget);
+          p2Slider.addEventListener('input', updateWidget);
+          var presets = document.querySelectorAll('.preset-btn');
+          presets.forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              p1Slider.value = btn.getAttribute('data-p1');
+              p2Slider.value = btn.getAttribute('data-p2');
+              updateWidget();
+            });
+          });
+          updateWidget();
+        }
+
+        // 2. TriviaQA / Jeopardy transfer heatmap toggle
+        var tabs = document.querySelectorAll('.fig-tab');
+        var transferImg = document.getElementById('transfer-img');
+        var transferCaption = document.getElementById('transfer-caption');
+        var captions = {
+          triviaqa: '<strong>Figure 3 (Transfer Asymmetry &amp; Random-Label Stress Test, Olmo 3 7B &mdash; TriviaQA).</strong> <strong>Left:</strong> Full-set AUC when training an adapter on one checkpoint (rows) and evaluating on another (columns). Forward transfer (upper right) stays remarkably strong (e.g., 10% &rarr; 100% gets 0.870), while backward transfer (lower left) degrades sharply (100% &rarr; 10% drops to 0.671). <strong>Right:</strong> Jointly training on two checkpoints where the second (orange) gets <em>random</em> Bernoulli(0.5) labels causes the second checkpoint\'s AUC to plummet (down to 0.310 on 50%, 90%) with virtually <strong>no penalty</strong> to the first checkpoint.',
+          jeopardy: '<strong>Figure 3 (Transfer Asymmetry &amp; Random-Label Stress Test, Olmo 3 7B &mdash; Jeopardy).</strong> The exact same phenomena appear on Jeopardy: forward transfer (upper right) stays strong while backward transfer (lower left) collapses, and random training labels on a second checkpoint drive its AUC down at no cost to the first checkpoint.'
+        };
+        var srcs = {
+          triviaqa: 'assets/persistent-calibration/triviaqa_transfer.svg',
+          jeopardy: 'assets/persistent-calibration/jeopardy_transfer.svg'
+        };
+
+        tabs.forEach(function (tab) {
+          tab.addEventListener('click', function () {
+            var target = tab.getAttribute('data-target');
+            tabs.forEach(function (t) {
+              t.classList.toggle('active', t === tab);
+              t.setAttribute('aria-selected', t === tab ? 'true' : 'false');
+            });
+            if (transferImg && srcs[target]) {
+              transferImg.src = srcs[target];
+            }
+            if (transferCaption && captions[target]) {
+              transferCaption.innerHTML = captions[target];
+            }
+          });
+        });
+
+        // 3. Copy BibTeX button
+        var copyBtn = document.getElementById('copy-bibtex');
+        var bibtexEl = document.getElementById('bibtex-code');
+        if (copyBtn && bibtexEl) {
+          copyBtn.addEventListener('click', function () {
+            var text = bibtexEl.textContent;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(text).then(function () {
+                copyBtn.textContent = 'Copied!';
+                setTimeout(function () { copyBtn.textContent = 'Copy'; }, 1800);
+              });
+            }
+          });
+        }
+
+        // 4. Active section highlighting in sticky TOC
+        var tocLinks = Array.prototype.slice.call(document.querySelectorAll('.toc-sidebar .toc a[href^="#"]'));
+        var headings = tocLinks
+          .map(function (a) { return document.getElementById(a.getAttribute('href').slice(1)); })
+          .filter(Boolean);
+        if (tocLinks.length && headings.length) {
+          function updateActiveToc() {
+            var currentId = headings[0].id;
+            for (var i = 0; i < headings.length; i++) {
+              if (headings[i].getBoundingClientRect().top <= 130) {
+                currentId = headings[i].id;
+              }
+            }
+            tocLinks.forEach(function (a) {
+              a.classList.toggle('active', a.getAttribute('href') === '#' + currentId);
+            });
+          }
+          window.addEventListener('scroll', updateActiveToc, { passive: true });
+          updateActiveToc();
+        }
+      })();
+    </script>
+  </body>
+</html>
